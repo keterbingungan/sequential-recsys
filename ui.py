@@ -1,4 +1,6 @@
+import io
 import sys
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -9,7 +11,7 @@ import torch
 # --- Konfigurasi Path ---
 PROJECT_ROOT = Path(__file__).resolve().parent
 AUTHOR_REPO = PROJECT_ROOT / "paper_implementation"
-MODEL_PATH = PROJECT_ROOT / "models/sasrec_pps_model_bundle.pt"
+MODEL_PATH = PROJECT_ROOT / "models/sasrec_pps_model_bundle"
 UI_USERS_PATH = PROJECT_ROOT / "data/sandbox/ui_featured_15.csv"
 HISTORY_PATH = PROJECT_ROOT / "data/sandbox/lastfm_150users.parquet"  # Opsional untuk menampilkan riwayat lagu
 
@@ -36,10 +38,24 @@ def load_ui_users(path: Path) -> pd.DataFrame:
     return df
 
 
+def _load_torch_bundle(path: Path):
+    """Load PyTorch checkpoint from either a .pt file or an extracted bundle directory."""
+    if path.is_dir():
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as zf:
+            for file_path in path.rglob("*"):
+                if file_path.is_file():
+                    arcname = f"{path.name}/{file_path.relative_to(path).as_posix()}"
+                    zf.write(file_path, arcname)
+        buf.seek(0)
+        return torch.load(buf, map_location="cpu", weights_only=True)
+    return torch.load(path, map_location="cpu", weights_only=True)
+
+
 @st.cache_resource
 def load_model_checkpoint(path: Path):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    checkpoint = _load_torch_bundle(path)
     required_keys = {
         "format_version",
         "state_dict",
@@ -77,6 +93,7 @@ def load_model_checkpoint(path: Path):
         "model": model,
         "device": device,
         "config": config,
+        "item_to_index": checkpoint["item_to_index"],
         "index_to_item": checkpoint["index_to_item"],
         "user_histories": checkpoint["user_histories"],
     }
@@ -89,12 +106,26 @@ def load_optional_history(path: Path) -> pd.DataFrame | None:
     return None
 
 
-def get_recommendations(bundle: dict, user_id: str, top_k: int, pps_weight: float) -> pd.DataFrame:
+def get_recommendations(
+    bundle: dict,
+    user_id: str,
+    top_k: int,
+    pps_weight: float,
+    history_df: pd.DataFrame | None = None,
+) -> pd.DataFrame:
     model = bundle["model"]
     config = bundle["config"]
     user_histories = bundle["user_histories"]
+    item_to_index = bundle["item_to_index"]
     device = bundle["device"]
     seq = user_histories.get(user_id, [])
+    if not seq and history_df is not None:
+        user_items = (
+            history_df[history_df["user_id"] == user_id]
+            .sort_values("timestamp")["item_id"]
+            .tolist()
+        )
+        seq = [item_to_index[iid] for iid in user_items if iid in item_to_index]
     if not seq:
         raise ValueError(f"Riwayat sequence untuk user '{user_id}' tidak ditemukan di checkpoint.")
 
@@ -151,7 +182,15 @@ if not MODEL_PATH.exists():
 
 users_df = load_ui_users(UI_USERS_PATH)
 model_bundle = load_model_checkpoint(MODEL_PATH)
+history_df = load_optional_history(HISTORY_PATH)
 available_user_ids = set(model_bundle["user_histories"])
+if history_df is not None:
+    item_to_index = model_bundle["item_to_index"]
+    for uid in users_df["user_id"].tolist():
+        if uid not in available_user_ids:
+            uid_items = history_df.loc[history_df["user_id"] == uid, "item_id"]
+            if any(iid in item_to_index for iid in uid_items):
+                available_user_ids.add(uid)
 supported_users_df = users_df[users_df["user_id"].isin(available_user_ids)]
 unsupported_user_count = len(users_df) - len(supported_users_df)
 if supported_users_df.empty:
@@ -162,7 +201,6 @@ if unsupported_user_count:
         f"{unsupported_user_count} profile(s) are unavailable because their histories "
         "were not saved in the checkpoint."
     )
-history_df = load_optional_history(HISTORY_PATH)
 
 # --- Sidebar: Kontrol Sandbox ---
 with st.sidebar:
@@ -223,7 +261,9 @@ left_col, right_col = st.columns([3, 2], gap="large")
 with left_col:
     st.subheader(f"Top-{top_k} Rekomendasi (SASRec-PPS)")
     try:
-        rec_df = get_recommendations(model_bundle, selected_user_id, top_k=top_k, pps_weight=pps_weight)
+        rec_df = get_recommendations(
+            model_bundle, selected_user_id, top_k=top_k, pps_weight=pps_weight, history_df=history_df
+        )
         st.dataframe(rec_df, use_container_width=True, hide_index=True)
     except Exception as e:
         st.warning(f"Gagal menghasilkan rekomendasi: {e}")

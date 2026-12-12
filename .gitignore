@@ -1,2 +1,5 @@
 data/lastfm-dataset-1k.snappy.parquet
 train_models.py
+__pycache__/
+*.pyc
+
