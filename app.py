@@ -882,7 +882,7 @@ def main():
             st.markdown("".join(rec_rows), unsafe_allow_html=True)
 
         with col_top:
-            st.markdown('<div class="sp-section-title">Most Played (PPS Driver)</div>', unsafe_allow_html=True)
+            st.markdown('<div class="sp-section-title">Most Played</div>', unsafe_allow_html=True)
             top_played = df_user["item_id"].value_counts().head(20).reset_index()
             top_played.columns = ["item_id", "plays"]
             top_rows = []
